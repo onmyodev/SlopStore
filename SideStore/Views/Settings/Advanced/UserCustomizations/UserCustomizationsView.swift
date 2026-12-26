@@ -50,32 +50,9 @@ struct UserCustomizationsView: View {
     @State private var isChecksumVerificationEnabled: Bool = UserDefaults.standard.isChecksumVerificationEnabled
     @State private var isFileSizeVerificationEnabled: Bool = UserDefaults.standard.isFileSizeVerificationEnabled
     @State private var permissionCheckingDisabled: Bool = UserDefaults.standard.permissionCheckingDisabled
-    @State private var isCellularRefreshEnabled: Bool = UserDefaults.standard.isCellularRefreshEnabled
-    @State private var turnOnDataShortcutName: String = UserDefaults.standard.turnOnDataShortcutName
-    @State private var turnOffDataShortcutName: String = UserDefaults.standard.turnOffDataShortcutName
-    @State private var turnOnBaseDelayText: String = {
-        let delay = CellularRefreshManager.shared.turnOnDataBaseDelayOverride ?? AppConstants.Shortcuts.defaultTurnOnDataBaseDelay
-        return String(delay)
-    }()
-    @State private var turnOffBaseDelayText: String = {
-        let delay = CellularRefreshManager.shared.turnOffDataBaseDelayOverride ?? AppConstants.Shortcuts.defaultTurnOffDataBaseDelay
-        return String(delay)
-    }()
     @State private var wireGuardExportURL: URL? = nil
 
     @State private var isFreeAccount: Bool = false
-
-    struct EditDialogState: Identifiable {
-        let id = UUID()
-        let title: String
-        let message: String
-        let placeholder: String
-        let keyboardType: UIKeyboardType
-        let onSave: (String) -> Void
-    }
-
-    @State private var editDialog: EditDialogState? = nil
-    @State private var editingValueText: String = ""
 
     var body: some View {
         ScrollView {
@@ -337,10 +314,7 @@ struct UserCustomizationsView: View {
                     .cornerRadius(14)
                 }
 
-                // Section 4: CELLULAR REFRESH
-                cellularRefreshShortcutsSection
-
-                // Section 5: MINIMUXER BACKEND
+                // Section 4: MINIMUXER BACKEND
                 VStack(alignment: .leading, spacing: 8) {
                     Text("MINIMUXER BACKEND")
                         .font(.system(size: 13, weight: .semibold))
@@ -380,6 +354,13 @@ struct UserCustomizationsView: View {
                     }
                     .background(Color.settingsRowBackground)
                     .cornerRadius(14)
+
+                    if ConnectionConfig.shared.useDirectLockdown {
+                        Text("Direct (No VPN) in Connection Config uses the libimobiledevice backend. Change Connection Mode to use a different backend.")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color.white.opacity(0.6))
+                            .padding(.horizontal, 16)
+                    }
                 }
 
                 // Section 6: BACKGROUND SERVICE
@@ -503,29 +484,6 @@ struct UserCustomizationsView: View {
                 ActivityViewController(activityItems: [url])
             }
         }
-        .alert(
-            editDialog?.title ?? "",
-            isPresented: Binding<Bool>(
-                get: { editDialog != nil },
-                set: { if !$0 { editDialog = nil } }
-            )
-        ) {
-            TextField(editDialog?.placeholder ?? "", text: $editingValueText)
-                #if !os(tvOS)
-                .keyboardType(editDialog?.keyboardType ?? .default)
-                #endif
-            SwiftUI.Button("OK") {
-                if let dialog = editDialog {
-                    dialog.onSave(editingValueText)
-                }
-                editDialog = nil
-            }
-            SwiftUI.Button("Cancel", role: .cancel) {
-                editDialog = nil
-            }
-        } message: {
-            Text(editDialog?.message ?? "")
-        }
         .task {
             isFreeAccount = (try? await AuthManager.shared.getAuthenticatedTeam())?.type == .free
         }
@@ -553,208 +511,6 @@ struct UserCustomizationsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .frame(minHeight: 50)
-    }
-
-    private func textFieldRow(
-        title: String,
-        subtitle: String? = nil,
-        placeholder: String,
-        value: String,
-        unit: String? = nil,
-        onTap: @escaping () -> Void
-    ) -> some View {
-        SwiftUI.Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 6) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(.white)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let subtitle = subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundColor(Color.white.opacity(0.6))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                HStack {
-                    Text(value.isEmpty ? placeholder : (unit != nil ? "\(value) \(unit!)" : value))
-                        .font(.system(size: 15))
-                        .foregroundColor(value.isEmpty ? Color.white.opacity(0.3) : .white)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.white.opacity(0.08))
-                .cornerRadius(8)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-        }
-    }
-
-    @ViewBuilder
-    private var cellularRefreshShortcutsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CELLULAR REFRESH")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.6))
-                .padding(.horizontal, 16)
-
-            VStack(spacing: 0) {
-                toggleRow(
-                    title: "Cellular Refresh",
-                    subtitle: "Automatically toggle cellular data via Shortcuts during refresh",
-                    isOn: Binding(
-                        get: { isCellularRefreshEnabled },
-                        set: { newValue in
-                            isCellularRefreshEnabled = newValue
-                            CellularRefreshManager.shared.setEnabled(newValue)
-                        }
-                    )
-                )
-
-                divider
-
-                textFieldRow(
-                    title: "Turn On Cellular Shortcut",
-                    subtitle: "Name of the shortcut in Apple Shortcuts app",
-                    placeholder: AppConstants.Shortcuts.defaultTurnOnDataShortcutName,
-                    value: turnOnDataShortcutName,
-                    onTap: openTurnOnShortcutDialog
-                )
-
-                divider
-
-                textFieldRow(
-                    title: "Turn Off Cellular Shortcut",
-                    subtitle: "Name of the shortcut in Apple Shortcuts app",
-                    placeholder: AppConstants.Shortcuts.defaultTurnOffDataShortcutName,
-                    value: turnOffDataShortcutName,
-                    onTap: openTurnOffShortcutDialog
-                )
-
-                divider
-
-                textFieldRow(
-                    title: "Turn On Base Delay",
-                    subtitle: "Base wait time after turning on data (seconds, ≥ 0)",
-                    placeholder: String(AppConstants.Shortcuts.defaultTurnOnDataBaseDelay),
-                    value: turnOnBaseDelayText,
-                    unit: "s",
-                    onTap: openTurnOnBaseDelayDialog
-                )
-
-                divider
-
-                textFieldRow(
-                    title: "Turn Off Base Delay",
-                    subtitle: "Base wait time after turning off data (seconds, ≥ 0)",
-                    placeholder: String(AppConstants.Shortcuts.defaultTurnOffDataBaseDelay),
-                    value: turnOffBaseDelayText,
-                    unit: "s",
-                    onTap: openTurnOffBaseDelayDialog
-                )
-
-                divider
-
-                SwiftUI.Button(action: resetCellularDefaults) {
-                    HStack {
-                        Spacer()
-                        Text("Reset to Defaults")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.red)
-                        Spacer()
-                    }
-                    .padding(.vertical, 12)
-                }
-            }
-            .background(Color.settingsRowBackground)
-            .cornerRadius(14)
-        }
-    }
-
-    private func openTurnOnShortcutDialog() {
-        editingValueText = turnOnDataShortcutName
-        editDialog = EditDialogState(
-            title: "Turn On Cellular Shortcut",
-            message: "Name of the shortcut in Apple Shortcuts app",
-            placeholder: AppConstants.Shortcuts.defaultTurnOnDataShortcutName,
-            keyboardType: .default,
-            onSave: { newValue in
-                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolved = trimmed.isEmpty ? AppConstants.Shortcuts.defaultTurnOnDataShortcutName : trimmed
-                let sanitized = CellularRefreshManager.sanitizeShortcutName(resolved, fallback: AppConstants.Shortcuts.defaultTurnOnDataShortcutName)
-                turnOnDataShortcutName = sanitized
-                CellularRefreshManager.shared.setTurnOnDataShortcutName(sanitized)
-            }
-        )
-    }
-
-    private func openTurnOffShortcutDialog() {
-        editingValueText = turnOffDataShortcutName
-        editDialog = EditDialogState(
-            title: "Turn Off Cellular Shortcut",
-            message: "Name of the shortcut in Apple Shortcuts app",
-            placeholder: AppConstants.Shortcuts.defaultTurnOffDataShortcutName,
-            keyboardType: .default,
-            onSave: { newValue in
-                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolved = trimmed.isEmpty ? AppConstants.Shortcuts.defaultTurnOffDataShortcutName : trimmed
-                let sanitized = CellularRefreshManager.sanitizeShortcutName(resolved, fallback: AppConstants.Shortcuts.defaultTurnOffDataShortcutName)
-                turnOffDataShortcutName = sanitized
-                CellularRefreshManager.shared.setTurnOffDataShortcutName(sanitized)
-            }
-        )
-    }
-
-    private func openTurnOnBaseDelayDialog() {
-        editingValueText = turnOnBaseDelayText
-        editDialog = EditDialogState(
-            title: "Turn On Base Delay",
-            message: "Base wait time after turning on data (seconds, ≥ 0)",
-            placeholder: String(AppConstants.Shortcuts.defaultTurnOnDataBaseDelay),
-            keyboardType: .decimalPad,
-            onSave: { newValue in
-                let filtered = newValue.filter { "0123456789.".contains($0) }
-                if let delay = Double(filtered), delay >= 0 {
-                    turnOnBaseDelayText = String(delay)
-                    CellularRefreshManager.shared.setTurnOnDataBaseDelayOverride(delay)
-                } else {
-                    turnOnBaseDelayText = String(AppConstants.Shortcuts.defaultTurnOnDataBaseDelay)
-                    CellularRefreshManager.shared.setTurnOnDataBaseDelayOverride(nil)
-                }
-            }
-        )
-    }
-
-    private func openTurnOffBaseDelayDialog() {
-        editingValueText = turnOffBaseDelayText
-        editDialog = EditDialogState(
-            title: "Turn Off Base Delay",
-            message: "Base wait time after turning off data (seconds, ≥ 0)",
-            placeholder: String(AppConstants.Shortcuts.defaultTurnOffDataBaseDelay),
-            keyboardType: .decimalPad,
-            onSave: { newValue in
-                let filtered = newValue.filter { "0123456789.".contains($0) }
-                if let delay = Double(filtered), delay >= 0 {
-                    turnOffBaseDelayText = String(delay)
-                    CellularRefreshManager.shared.setTurnOffDataBaseDelayOverride(delay)
-                } else {
-                    turnOffBaseDelayText = String(AppConstants.Shortcuts.defaultTurnOffDataBaseDelay)
-                    CellularRefreshManager.shared.setTurnOffDataBaseDelayOverride(nil)
-                }
-            }
-        )
-    }
-
-    private func resetCellularDefaults() {
-        CellularRefreshManager.shared.resetToDefaults()
-        turnOnDataShortcutName = AppConstants.Shortcuts.defaultTurnOnDataShortcutName
-        turnOffDataShortcutName = AppConstants.Shortcuts.defaultTurnOffDataShortcutName
-        turnOnBaseDelayText = String(AppConstants.Shortcuts.defaultTurnOnDataBaseDelay)
-        turnOffBaseDelayText = String(AppConstants.Shortcuts.defaultTurnOffDataBaseDelay)
     }
 
     private var customizeAppExtensionsBinding: Binding<AppExtensionCustomization> {

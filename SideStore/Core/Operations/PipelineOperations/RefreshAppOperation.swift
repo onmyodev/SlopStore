@@ -30,30 +30,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         }
         self.setProgress(10)
         
-        if self.context.isCellularRefreshGroup {
-            debugLog("[RefreshAppOperation] Queueing \(self.context.bundleIdentifier) into batch profile injection (isCellularRefreshGroup = true)")
-            self.context.sharedContext.addPendingProfileBatch(PendingProfileBatch(
-                bundleID: self.context.bundleIdentifier,
-                profiles: profiles.values.map { $0.data },
-                app: self.context.installedApp,
-                certStatus: self.context.targetCertStatus
-            ))
-            self.setProgress(85)
-            guard let app = self.context.installedApp else {
-                throw OperationError.invalidParameters("RefreshAppOperation: context.installedApp is nil")
-            }
-            return app
-        }
-        
-        do {
-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
-            for p in profiles {
-                try await installProvisioningProfiles(p.value.data)
-            }
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
-        } catch {
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
-            throw error
+        for p in profiles {
+            try await installProvisioningProfiles(p.value.data)
         }
         
         self.setProgress(80)

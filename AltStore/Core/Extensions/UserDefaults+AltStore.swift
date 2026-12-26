@@ -220,15 +220,6 @@ public extension UserDefaults
         get { self.bool(forKey: #function) }
         set { self.set(newValue, forKey: #function) }
     }
-    @objc var turnOffDataShortcutName: String {
-        get { self.string(forKey: #function) ?? "TurnOffData" }
-        set { self.set(newValue, forKey: #function) }
-    }
-    @objc var turnOnDataShortcutName: String {
-        get { self.string(forKey: #function) ?? "TurnOnData" }
-        set { self.set(newValue, forKey: #function) }
-    }
-    
     var customizeAppExtensions: AppExtensionCustomization {
         get {
             let option = _customizeAppExtensions.flatMap { AppExtensionCustomization(rawValue: $0) } ?? .promptUser
@@ -486,11 +477,6 @@ public extension UserDefaults
         }
     }
     
-    @objc var isCellularRefreshEnabled: Bool {
-        get { self.bool(forKey: #function) }
-        set { self.set(newValue, forKey: #function) }
-    }
-
     @objc var useLocalVPN: Bool {
         get { self.bool(forKey: #function) }
         set { self.set(newValue, forKey: #function) }
@@ -582,9 +568,6 @@ public extension UserDefaults
             #keyPath(UserDefaults.pairingFileEditSuppressedSHAs): [String: Bool](),
             #keyPath(UserDefaults.isRotateLogsOnStartupEnabled): true,
             #keyPath(UserDefaults.recreateDatabaseOnNextStart): false,
-            #keyPath(UserDefaults.isCellularRefreshEnabled): false,
-            #keyPath(UserDefaults.turnOffDataShortcutName): "TurnOffData",
-            #keyPath(UserDefaults.turnOnDataShortcutName): "TurnOnData",
             #keyPath(UserDefaults.isPairingReset): true,
             #keyPath(UserDefaults.isDebugModeEnabled): false,
             #keyPath(UserDefaults.isDeviceRegistered): false,

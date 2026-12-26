@@ -30,6 +30,9 @@ SideStore is a just regular, sandboxed iOS application. The AltStore app target 
 ### EM Proxy
 [EM Proxy](https://github.com/jkcoxson/em_proxy) powers the defining feature of SideStore: untethered app installation. By leveraging a custom-built App Store app with additional entitlements ([LocalDevVPN](https://github.com/jkcoxson/LocalDevVPN)) to create the VPN tunnel for us, it allows SideStore to take advantage of [Jitterbug](https://github.com/osy/Jitterbug)'s loopback method without requiring a paid developer account.
 
+### Direct Lockdown
+Connection Config can also use a direct lockdownd transport based on the [ldprobe](https://github.com/zhosix/ldprobe) research. On iOS 26.4+ it reaches this device's lockdownd without LocalDevVPN, over Wi-Fi or a Personal Hotspot (`bridge100`) on cellular data. It requires a classic Lockdown pairing record; Remote Pairing-only pairing files cannot use this mode, and pure cellular without Personal Hotspot or Airplane Mode is unsupported.
+
 ### Minimuxer
 [Minimuxer](https://github.com/jkcoxson/minimuxer) is a lockdown muxer that can run inside iOS’s sandbox. It replicates Apple’s usbmuxd protocol on macOS to “discover” devices to interface with LocalDevVPN on-device.
 

@@ -196,9 +196,6 @@ final class PipelineRunner: Sendable
         
         
         let operationsCount = operations.count
-        let isCellularRefreshGroup = (operationsCount >= 2 && CellularRefreshManager.shared.isCellularMode)
-        group.isCellularRefreshGroup = isCellularRefreshGroup
-        debugLog("[PipelineRunner] Configured pipeline for \(operationsCount) operation(s): isCellularRefreshGroup = \(isCellularRefreshGroup) (isCellularMode = \(CellularRefreshManager.shared.isCellularMode))")
 
         // run the operation pipeline
         try await withThrowingTaskGroup(of: Void.self) { taskGroup in
@@ -208,22 +205,6 @@ final class PipelineRunner: Sendable
                 }
             }
             while let _ = try await taskGroup.next() {}
-        }
-
-        // Run standalone batch profile injection if cellular refresh group with at least 2 operations
-        if isCellularRefreshGroup && operationsCount >= 2 && !group.sharedContext.pendingProfiles.isEmpty {
-            debugLog("[PipelineRunner] Starting batch profile injection for \(group.sharedContext.pendingProfiles.count) app(s)...")
-            let injectContext = StandaloneOperationContext(steps: .injectBatchProfiles, dbBackgroundContext: group.dbContext)
-            let injectOp = try InjectBatchProfilesOperation(
-                batches: Array(group.sharedContext.pendingProfiles.values),
-                context: injectContext,
-                onAppCompleted: { [weak self] bundleID in
-                    if let op = operations.first(where: { $0.bundleIdentifier == bundleID }) {
-                        self?.progress.progress(for: op)?.completedUnitCount = 100
-                    }
-                }
-            )
-            try await injectOp.execute()
         }
 
         await MainActor.run {
@@ -281,9 +262,7 @@ final class PipelineRunner: Sendable
                 )
                 try await scheduleNotifOp.execute()
             }
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
         } catch {
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
             progress.set(nil, for: operation)
             
             let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
@@ -322,8 +301,6 @@ final class PipelineRunner: Sendable
             additionalEntitlements: defaultEntitlements,
             activeSigningCertificate: CertificateManager.shared.activeCertificate?.certificate
         )
-        context.isCellularRefreshGroup = group.isCellularRefreshGroup
-        context.groupOperationsCount = operationsCount
         
         switch operation {
             case .install(_, let customID), .reinstall(_, let customID):
@@ -385,5 +362,4 @@ extension RefreshGroup {
         return ctx
     }
 }
-
 
