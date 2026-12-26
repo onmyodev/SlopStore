@@ -37,6 +37,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     public static let shared = IdeviceGateway()
     public let requiresUsbmuxd: Bool = false
     var lastError: Error? = nil
+    public var requiresReachableEndpoint: Bool { !usesDirectLockdownUsbmuxd }
 
     /// Direct Lockdown routes classic lockdown traffic through our local
     /// usbmuxd relay instead of a TCP provider pointed at the VPN peer.
@@ -81,6 +82,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var pairingFile: OpaquePointer? = nil
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
+    private var lockdownRSDHeartbeat: LockdownRSDHeartbeat? = nil
 
     public override init() {
         try! super.init()
@@ -92,6 +94,8 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     public override func cleanup() {
         debugLog("[IdeviceGateway] cleanup() called")
+        lockdownRSDHeartbeat?.stop()
+        lockdownRSDHeartbeat = nil
         if let pairingFile = self.pairingFile {
             verboseLog("[IdeviceGateway] cleanup() freeing pairingFile")
             if pairingFileType == .rppairing {
@@ -308,6 +312,129 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing succeeded, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
     }
 
+    /// Returns an RSD adapter/handshake for the active pairing protocol.
+    ///
+    /// Remote Pairing already exposes RSD directly. Classic Lockdown reaches
+    /// the same services through CoreDeviceProxy, which is required for
+    /// personalized and Cryptex DDIs on iOS 17+.
+    private func ensureRSDConnection() throws {
+        if adapter != nil && handshake != nil { return }
+        if pairingFileType == .rppairing {
+            try ensureRPConnection()
+        } else {
+            try ensureLockdownRSDConnection()
+        }
+    }
+
+    private func ensureLockdownRSDConnection() throws {
+        debugLog("[IdeviceGateway] ensureLockdownRSDConnection() started")
+        if adapter != nil && handshake != nil { return }
+        guard pairingFileType == .lockdown else {
+            throw IdeviceGatewayError(.invalidPairingFile, reason: "Expected a classic Lockdown pairing file for the CoreDeviceProxy tunnel")
+        }
+
+        let provider = usesDirectLockdownUsbmuxd
+            ? try makeUsbmuxdProvider(purpose: "ensureLockdownRSDConnection")
+            : try makeTcpProvider(purpose: "ensureLockdownRSDConnection")
+        defer { idevice_provider_free(provider) }
+
+        // iOS tears down CoreDeviceProxy's tunnel shortly after the Lockdown
+        // heartbeat stops answering. Connect the heartbeat before the proxy.
+        if lockdownRSDHeartbeat?.isAnswering != true {
+            lockdownRSDHeartbeat?.stop()
+            lockdownRSDHeartbeat = nil
+
+            var heartbeatClient: OpaquePointer? = nil
+            let heartbeatError = heartbeat_connect(provider, &heartbeatClient)
+            if let heartbeatError {
+                let message = getErrorMessage(from: heartbeatError)
+                let code = heartbeatError.pointee.code
+                let subCode = heartbeatError.pointee.sub_code
+                idevice_error_free(heartbeatError)
+                debugLog("[IdeviceGateway] ensureLockdownRSDConnection() heartbeat_connect failed: [\(code)/\(subCode)] \(message); continuing without heartbeat")
+            } else if let heartbeatClient {
+                let heartbeat = LockdownRSDHeartbeat(client: heartbeatClient)
+                lockdownRSDHeartbeat = heartbeat
+                if heartbeat.waitUntilAnswered(timeout: 5) {
+                    verboseLog("[IdeviceGateway] ensureLockdownRSDConnection() heartbeat is answering")
+                } else {
+                    debugLog("[IdeviceGateway] ensureLockdownRSDConnection() heartbeat has not answered yet; continuing")
+                }
+            }
+        } else {
+            verboseLog("[IdeviceGateway] ensureLockdownRSDConnection() reusing active heartbeat")
+        }
+
+        var proxy: OpaquePointer? = nil
+        let proxyError = core_device_proxy_connect(provider, &proxy)
+        if let proxyError {
+            let message = getErrorMessage(from: proxyError)
+            let code = proxyError.pointee.code
+            let subCode = proxyError.pointee.sub_code
+            idevice_error_free(proxyError)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to connect to CoreDeviceProxy: [\(code)/\(subCode)] \(message)")
+        }
+        guard let proxy else {
+            throw IdeviceGatewayError(.serviceError, reason: "CoreDeviceProxy handle was nil")
+        }
+
+        var rsdPort: UInt16 = 0
+        let portError = core_device_proxy_get_server_rsd_port(proxy, &rsdPort)
+        if let portError {
+            let message = getErrorMessage(from: portError)
+            idevice_error_free(portError)
+            core_device_proxy_free(proxy)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to read CoreDeviceProxy RSD port: \(message)")
+        }
+        guard rsdPort != 0 else {
+            core_device_proxy_free(proxy)
+            throw IdeviceGatewayError(.serviceError, reason: "CoreDeviceProxy reported RSD port 0")
+        }
+
+        var newAdapter: OpaquePointer? = nil
+        // core_device_proxy_create_tcp_adapter consumes `proxy`, even on error.
+        let adapterError = core_device_proxy_create_tcp_adapter(proxy, &newAdapter)
+        if let adapterError {
+            let message = getErrorMessage(from: adapterError)
+            idevice_error_free(adapterError)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to create CoreDeviceProxy TCP adapter: \(message)")
+        }
+        guard let newAdapter else {
+            throw IdeviceGatewayError(.serviceError, reason: "CoreDeviceProxy TCP adapter was nil")
+        }
+
+        var stream: OpaquePointer? = nil
+        let streamError = adapter_connect(newAdapter, rsdPort, &stream)
+        if let streamError {
+            let message = getErrorMessage(from: streamError)
+            idevice_error_free(streamError)
+            adapter_free(newAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to connect to the RSD port \(rsdPort): \(message)")
+        }
+        guard let stream else {
+            adapter_free(newAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "RSD stream was nil")
+        }
+
+        var newHandshake: OpaquePointer? = nil
+        // rsd_handshake_new consumes `stream`.
+        let handshakeError = rsd_handshake_new(stream, &newHandshake)
+        if let handshakeError {
+            let message = getErrorMessage(from: handshakeError)
+            idevice_error_free(handshakeError)
+            adapter_free(newAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "RSD handshake failed: \(message)")
+        }
+        guard let newHandshake else {
+            adapter_free(newAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "RSD handshake was nil")
+        }
+
+        adapter = newAdapter
+        handshake = newHandshake
+        debugLog("[IdeviceGateway] ensureLockdownRSDConnection() CoreDeviceProxy RSD tunnel ready (port \(rsdPort))")
+    }
+
     private enum PairingErrorCode: Int32 {
         case invalidHostID = 18
         // case pairingDialogResponsePending = 30 // Interactive pairing setup error, not an existing pairing file issue
@@ -342,7 +469,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         action: (OpaquePointer) throws -> T
     ) throws -> T {
         debugLog("[IdeviceGateway] performWithService(\(serviceName)) started")
-        try ensureRPConnection()
+        try ensureRSDConnection()
         var client: OpaquePointer? = nil
         var err = connect(adapter, handshake, &client)
         if let firstErr = err {
@@ -361,7 +488,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             // Retry once with a fresh connection tunnel
             debugLog("[IdeviceGateway] performWithService(\(serviceName)) retrying with fresh connection...")
             do {
-                try ensureRPConnection()
+                try ensureRSDConnection()
                 err = connect(adapter, handshake, &client)
             } catch let gwErr as IdeviceGatewayError {
                 lastError = gwErr
@@ -521,6 +648,54 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         return provider
     }
 
+    private func makeTcpProvider(purpose: String) throws -> OpaquePointer {
+        guard let deviceEndpointIp = deviceEndpointIp else {
+            debugLog("[IdeviceGateway] makeTcpProvider(\(purpose)) failed because deviceEndpointIp is nil")
+            throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
+        }
+
+        guard let pairingFileData = self.pairingFileData else {
+            debugLog("[IdeviceGateway] makeTcpProvider(\(purpose)) failed because pairingFileData is nil")
+            throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
+        }
+
+        var tempPairingFile: OpaquePointer? = nil
+        let parseErr = pairingFileData.withUnsafeBytes { buf in
+            return idevice_pairing_file_from_bytes(
+                buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                UInt(pairingFileData.count),
+                &tempPairingFile
+            )
+        }
+        if let parseErr = parseErr {
+            let msg = self.getErrorMessage(from: parseErr)
+            debugLog("[IdeviceGateway] makeTcpProvider(\(purpose)) failed to parse pairing file: \(msg)")
+            defer { safeFreeError(parseErr) }
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
+        }
+        guard let tempPairingFile = tempPairingFile else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
+        }
+
+        var provider: OpaquePointer? = nil
+        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
+            sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
+            }
+        }
+        if let provErr = provErr {
+            let msg = self.getErrorMessage(from: provErr)
+            debugLog("[IdeviceGateway] makeTcpProvider(\(purpose)) creation failed: \(msg)")
+            defer { safeFreeError(provErr) }
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider: \(msg)")
+        }
+        guard let provider = provider else {
+            debugLog("[IdeviceGateway] makeTcpProvider(\(purpose)) provider is nil")
+            throw IdeviceGatewayError(.connectionFailed, reason: "TCP Provider was nil")
+        }
+        return provider
+    }
+
     private func performWithUsbmuxdService<T>(
         connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
         cleanup: @escaping (OpaquePointer?) -> Void,
@@ -565,49 +740,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         action: (OpaquePointer) throws -> T
     ) throws -> T {
         verboseLog("[IdeviceGateway] performWithTcpService(\(serviceName)) started")
-        
-        guard let deviceEndpointIp = deviceEndpointIp else {
-            debugLog("[IdeviceGateway] performWithTcpService(\(serviceName)) failed because deviceEndpointIp is nil")
-            throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
-        }
-        
-
-
-        guard let pairingFileData = self.pairingFileData else {
-            debugLog("[IdeviceGateway] error: pairingFileData is nil")
-            throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
-        }
-
-        var tempPairingFile: OpaquePointer? = nil
-        let parseErr = pairingFileData.withUnsafeBytes { buf in
-            return idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &tempPairingFile)
-        }
-        if let parseErr = parseErr {
-            let msg = self.getErrorMessage(from: parseErr)
-            debugLog("[IdeviceGateway] error: Failed to parse temporary pairing file: \(msg)")
-            defer { safeFreeError(parseErr) }
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
-        }
-        guard let tempPairingFile = tempPairingFile else {
-            throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
-        }
-
-        var provider: OpaquePointer? = nil
-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
-            sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
-                return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
-            }
-        }
-        if let provErr = provErr {
-            let msg = self.getErrorMessage(from: provErr)
-            debugLog("[IdeviceGateway] error: Failed to create TCP provider: \(msg)")
-            defer { safeFreeError(provErr) }
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider: \(msg)")
-        }
-        guard let provider = provider else {
-            debugLog("[IdeviceGateway] error: TCP Provider was nil")
-            throw IdeviceGatewayError(.connectionFailed, reason: "TCP Provider was nil")
-        }
+        let provider = try makeTcpProvider(purpose: "performWithTcpService(\(serviceName))")
         var providerToFree: OpaquePointer? = provider
         defer {
             if let ptr = providerToFree {
@@ -1387,13 +1520,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private func syncMountPersonalizedDdi(image: Data, trustcache: Data, manifest: Data) throws {
         debugLog("[IdeviceGateway] mountPersonalizedDdi() called, image size: \(image.count), trustcache size: \(trustcache.count), manifest size: \(manifest.count)")
         try verifyInitialized()
-
-        if pairingFileType == .rppairing {
-            try mountPersonalizedDdiRsd(image: image, trustcache: trustcache, manifest: manifest)
-            return
-        }
-
-        try mountPersonalizedDdiIdevice(image: image, trustcache: trustcache, manifest: manifest)
+        // Lockdown pairing gets an RSD adapter through CoreDeviceProxy too, so
+        // both pairing modes use the same RSD personalized-mount path.
+        try mountPersonalizedDdiRsd(image: image, trustcache: trustcache, manifest: manifest)
     }
 
     private func mountPersonalizedDdiRsd(image: Data, trustcache: Data, manifest: Data) throws {
@@ -1453,175 +1582,18 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
     }
 
-    private func mountPersonalizedDdiIdevice(image: Data, trustcache: Data, manifest: Data) throws {
-        verboseLog("[IdeviceGateway] mountPersonalizedDdiIdevice() starting traditional/TCP provider mounting")
-
-        var provider: OpaquePointer? = nil
-        if usesDirectLockdownUsbmuxd {
-            provider = try makeUsbmuxdProvider(purpose: "mountPersonalizedDdiIdevice")
-        } else {
-            guard let deviceEndpointIp = deviceEndpointIp else {
-                debugLog("[IdeviceGateway] mountPersonalizedDdiIdevice() failed because deviceEndpointIp is nil")
-                throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
-            }
-
-            guard let pairingFileData = self.pairingFileData else {
-                debugLog("[IdeviceGateway] error: pairingFileData is nil")
-                throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
-            }
-
-            var tempPairingFile: OpaquePointer? = nil
-            let parseErr = pairingFileData.withUnsafeBytes { buf in
-                return idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &tempPairingFile)
-            }
-            if let parseErr = parseErr {
-                let msg = self.getErrorMessage(from: parseErr)
-                debugLog("[IdeviceGateway] error: Failed to parse temporary pairing file: \(msg)")
-                defer { safeFreeError(parseErr) }
-                throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
-            }
-            guard let tempPairingFile = tempPairingFile else {
-                throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
-            }
-
-            verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(MinimuxerConstants.lockdowndPort)...")
-            let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
-                sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
-                    return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
-                }
-            }
-            if let provErr = provErr {
-                debugLog("[IdeviceGateway] error: Failed to create TCP provider")
-                defer { safeFreeError(provErr) }
-                throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider")
-            }
-        }
-        guard let provider = provider else {
-            debugLog("[IdeviceGateway] error: TCP Provider was nil")
-            throw IdeviceGatewayError(.connectionFailed, reason: "TCP Provider was nil")
-        }
-
-        var providerToFree: OpaquePointer? = provider
-        defer {
-            if let ptr = providerToFree {
-                idevice_provider_free(ptr)
-            }
-        }
-
-        var chipID: UInt64 = 0
-        do {
-            verboseLog("[IdeviceGateway] connecting lockdownd...")
-            var lockdownClient: OpaquePointer? = nil
-            let connectErr = lockdownd_connect(provider, &lockdownClient)
-            if let connectErr = connectErr {
-                debugLog("[IdeviceGateway] error: lockdownd_connect failed")
-                providerToFree = nil
-                defer { idevice_error_free(connectErr) }
-                throw IdeviceGatewayError(.noConnection)
-            }
-            guard let lockdownClient = lockdownClient else {
-                debugLog("[IdeviceGateway] error: lockdownClient was nil after connect")
-                throw IdeviceGatewayError(.noConnection)
-            }
-            defer {
-                verboseLog("[IdeviceGateway] mountPersonalizedDdiIdevice() freeing lockdown client before mounter connect")
-                lockdownd_client_free(lockdownClient)
-            }
-
-            var plistVal: plist_t? = nil
-            verboseLog("[IdeviceGateway] querying UniqueChipID from lockdown...")
-            let valErr = lockdownd_get_value(lockdownClient, "UniqueChipID", nil, &plistVal)
-            if let valErr = valErr {
-                verboseLog("[IdeviceGateway] No existing lockdown session exists, starting new session...")
-                idevice_error_free(valErr)
-                var pf: OpaquePointer? = nil
-                let getPfErr = idevice_provider_get_pairing_file(provider, &pf)
-                if let getPfErr = getPfErr {
-                    defer { idevice_error_free(getPfErr) }
-                    throw IdeviceGatewayError(.connectionFailed, reason: "Failed to get pairing file for session retry")
-                }
-                guard let pf = pf else {
-                    throw IdeviceGatewayError(.connectionFailed, reason: "Pairing file nil for session retry")
-                }
-                defer { idevice_pairing_file_free(pf) }
-                let sessionErr = lockdownd_start_session(lockdownClient, pf)
-                if let sessionErr = sessionErr {
-                    debugLog("[IdeviceGateway] error: lockdownd_start_session failed")
-                    defer { idevice_error_free(sessionErr) }
-                    throw IdeviceGatewayError(.noConnection)
-                }
-                verboseLog("[IdeviceGateway] session started. Querying UniqueChipID again...")
-                let valErr2 = lockdownd_get_value(lockdownClient, "UniqueChipID", nil, &plistVal)
-                if let valErr2 = valErr2 {
-                    debugLog("[IdeviceGateway] error: lockdownd_get_value failed with session too")
-                    defer { idevice_error_free(valErr2) }
-                    throw IdeviceGatewayError(.serviceError, reason: "Failed to get UniqueChipID")
-                }
-            }
-            if let plistVal = plistVal {
-                defer { plist_free(plistVal) }
-                if plist_dict_get_item(plistVal, "Error") != nil {
-                    debugLog("[IdeviceGateway] error: UniqueChipID returned error plist")
-                    throw IdeviceGatewayError(.serviceError, reason: "Failed to get UniqueChipID: Prohibited")
-                }
-                var val: UInt64 = 0
-                plist_get_uint_val(plistVal, &val)
-                chipID = val
-                verboseLog("[IdeviceGateway] UniqueChipID (chipID) = \(chipID)")
-            }
-        }
-
-        verboseLog("[IdeviceGateway] connecting to image mounter service...")
-        var mounterClient: OpaquePointer? = nil
-        let mounterConnectErr = image_mounter_connect(provider, &mounterClient)
-        if let mounterConnectErr = mounterConnectErr {
-            debugLog("[IdeviceGateway] error: image_mounter_connect failed")
-            providerToFree = nil
-            defer { idevice_error_free(mounterConnectErr) }
-            throw IdeviceGatewayError(.serviceError, reason: "Failed to connect to image mounter")
-        }
-        guard let mounterClient = mounterClient else {
-            debugLog("[IdeviceGateway] error: mounterClient was nil")
-            throw IdeviceGatewayError(.serviceError, reason: "Mounter client was nil")
-        }
-        defer { image_mounter_free(mounterClient) }
-
-//        if try isDeveloperDiskImageMounted(mounterClient: mounterClient) {
-//            verboseLog("[IdeviceGateway] DeveloperDiskImage already mounted. Bypassing personalization.")
-//            return
-//        }
-
-        try image.withUnsafeBytes { imgBuf in
-            try trustcache.withUnsafeBytes { tcBuf in
-                try manifest.withUnsafeBytes { manBuf in
-                    verboseLog("[IdeviceGateway] mountPersonalizedDdiIdevice() mounting personalized image via idevice")
-                    let mountErr = image_mounter_mount_personalized(
-                        mounterClient,
-                        provider,
-                        imgBuf.bindMemory(to: UInt8.self).baseAddress,
-                        image.count,
-                        tcBuf.bindMemory(to: UInt8.self).baseAddress,
-                        trustcache.count,
-                        manBuf.bindMemory(to: UInt8.self).baseAddress,
-                        manifest.count,
-                        nil,
-                        chipID
-                    )
-                    if let mountErr = mountErr {
-                        let msg = self.getErrorMessage(from: mountErr)
-                        debugLog("[IdeviceGateway] mountPersonalizedDdiIdevice() mount failed: code=\(mountErr.pointee.code), message=\(msg)")
-                        defer { idevice_error_free(mountErr) }
-                        throw IdeviceGatewayError(.serviceError, reason: "Failed to mount personalized DDI, error: (\(msg))")
-                    }
-                    verboseLog("[IdeviceGateway] mountPersonalizedDdiIdevice() mount succeeded")
-                }
-            }
-        }
-    }
-
     private func syncIsDDIMounted() throws -> Bool {
         debugLog("[IdeviceGateway] isDDIMounted() called")
         try verifyInitialized()
+        let version = try currentDDIVersion()
+        if version.major < 17 {
+            return try legacyIsDDIMounted()
+        }
+        let variant = try currentDDIVariant(version: version)
+        return try syncIsDDIMounted(variant: variant)
+    }
+
+    private func legacyIsDDIMounted() throws -> Bool {
         return try performWithEitherService(
             connectRP: image_mounter_connect_rsd,
             connectLockdown: image_mounter_connect,
@@ -1630,6 +1602,108 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         ) { client in
             try isDeveloperDiskImageMounted(mounterClient: client)
         }
+    }
+
+    private func syncIsDDIMounted(variant: DDIVariant) throws -> Bool {
+        debugLog("[IdeviceGateway] isDDIMounted(variant: \(variant.rawValue)) called")
+        try verifyInitialized()
+
+        if variant.usesCryptex {
+            var installed: UnsafeMutablePointer<InstalledCryptexC>? = nil
+            defer { cryptexd_free_installed_cryptex(installed) }
+            var querySucceeded = false
+            do {
+                try ensureRSDConnection()
+                let err = cryptexd_installed_ddi(adapter, handshake, &installed)
+                if let err {
+                    let message = getErrorMessage(from: err)
+                    let code = err.pointee.code
+                    let subCode = err.pointee.sub_code
+                    idevice_error_free(err)
+                    debugLog("[IdeviceGateway] cryptexd_installed_ddi failed: [\(code)/\(subCode)] \(message)")
+                } else {
+                    querySucceeded = true
+                    if installed != nil {
+                        return true
+                    }
+                }
+            } catch {
+                debugLog("[IdeviceGateway] cryptex DDI query failed before reaching cryptexd: \(error.localizedDescription)")
+            }
+
+            if querySucceeded {
+                return false
+            }
+            // Some builds answer the image-mounter lookup even though the
+            // cryptex query failed; keep that as a fallback just like StosDebug.
+        }
+
+        return try performWithService(
+            connect: image_mounter_connect_rsd,
+            cleanup: image_mounter_free,
+            serviceName: "image mounter"
+        ) { client in
+            try isDeveloperDiskImageMounted(mounterClient: client)
+        }
+    }
+
+    private func currentDDIVersion() throws -> (major: Int, minor: Int) {
+        let version = try syncGetLockdownValue(key: "ProductVersion")
+        let components = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard let major = components.first.flatMap({ Int($0) }) else {
+            throw IdeviceGatewayError(.serviceError, reason: "Invalid ProductVersion '\(version)'")
+        }
+        let minor = components.count > 1 ? (Int(components[1]) ?? 0) : 0
+        return (major, minor)
+    }
+
+    private func currentDDIVariant(version: (major: Int, minor: Int)) throws -> DDIVariant {
+        let productType = try syncGetLockdownValue(key: "ProductType")
+        guard let variant = DDIVariant(
+            productType: productType,
+            majorVersion: version.major,
+            minorVersion: version.minor
+        ) else {
+            throw IdeviceGatewayError(.serviceError, reason: "Unsupported DDI device type '\(productType)'")
+        }
+        return variant
+    }
+
+    private func syncMountCryptexDdi(directoryPath: String) throws {
+        debugLog("[IdeviceGateway] mountCryptexDdi() called, directory: \(directoryPath)")
+        try verifyInitialized()
+
+        let version = try currentDDIVersion()
+        let variant = try currentDDIVariant(version: version)
+        guard variant.usesCryptex else {
+            throw IdeviceGatewayError(.serviceError, reason: "iOS \(version.major).\(version.minor) uses the personalized DDI, not the Cryptex DDI")
+        }
+
+        try ensureRSDConnection()
+
+        var assets: OpaquePointer? = nil
+        let assetsError = cryptex1_assets_load(directoryPath, &assets)
+        if let assetsError {
+            let message = getErrorMessage(from: assetsError)
+            let code = assetsError.pointee.code
+            let subCode = assetsError.pointee.sub_code
+            idevice_error_free(assetsError)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to load Cryptex DDI assets: [\(code)/\(subCode)] \(message)")
+        }
+        guard let assets else {
+            throw IdeviceGatewayError(.serviceError, reason: "Cryptex DDI assets handle was nil")
+        }
+        defer { cryptex1_assets_free(assets) }
+
+        let installError = cryptexd_install_ddi(adapter, handshake, assets, nil)
+        if let installError {
+            let message = getErrorMessage(from: installError)
+            let code = installError.pointee.code
+            let subCode = installError.pointee.sub_code
+            idevice_error_free(installError)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to install Cryptex DDI: [\(code)/\(subCode)] \(message)")
+        }
+        debugLog("[IdeviceGateway] mountCryptexDdi() succeeded")
     }
 
     private func isDeveloperDiskImageMounted(mounterClient: OpaquePointer) throws -> Bool {
@@ -2403,6 +2477,18 @@ extension IdeviceGateway {
     public func isDDIMounted() async throws -> Bool {
         try await withFFIDispatch {
             try self.syncIsDDIMounted()
+        }
+    }
+
+    public func isDDIMounted(variant: DDIVariant) async throws -> Bool {
+        try await withFFIDispatch {
+            try self.syncIsDDIMounted(variant: variant)
+        }
+    }
+
+    public func mountCryptexDdi(directoryPath: String) async throws {
+        try await withFFIDispatch {
+            try self.syncMountCryptexDdi(directoryPath: directoryPath)
         }
     }
 
