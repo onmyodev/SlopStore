@@ -38,6 +38,12 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     public let requiresUsbmuxd: Bool = false
     var lastError: Error? = nil
 
+    /// Direct Lockdown routes classic lockdown traffic through our local
+    /// usbmuxd relay instead of a TCP provider pointed at the VPN peer.
+    private var usesDirectLockdownUsbmuxd: Bool {
+        getenv("SIDESTORE_DIRECT_LOCKDOWN") != nil
+    }
+
     private func getRustPlistString(_ node: plist_t) -> String? {
         var valPtr: UnsafeMutablePointer<Int8>? = nil
         plist_get_string_val(node, &valPtr)
@@ -403,20 +409,13 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         return try action(client)
     }
 
-    private func performWithUsbmuxdService<T>(
-        connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
-        cleanup: @escaping (OpaquePointer?) -> Void,
-        serviceName: String,
-        action: (OpaquePointer) throws -> T
-    ) throws -> T {
-        verboseLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) started")
-        
+    private func makeUsbmuxdProvider(purpose: String) throws -> OpaquePointer {
         var addr: OpaquePointer? = nil
         var err: UnsafeMutablePointer<IdeviceFfiError>? = nil
 
         if let envVal = getenv("USBMUXD_SOCKET_ADDRESS") {
             let envAddr = String(cString: envVal)
-            verboseLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) using USBMUXD_SOCKET_ADDRESS: \(envAddr)")
+            verboseLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) using USBMUXD_SOCKET_ADDRESS: \(envAddr)")
             if envAddr.contains(":") {
                 let parts = envAddr.split(separator: ":")
                 if parts.count == 2, let portVal = UInt16(parts[1]) {
@@ -435,7 +434,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                         }
                     }
                 } else {
-                    debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) invalid USBMUXD_SOCKET_ADDRESS format: \(envAddr)")
+                    debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) invalid USBMUXD_SOCKET_ADDRESS format: \(envAddr)")
                 }
             } else {
                 #if os(macOS) || os(iOS)
@@ -443,7 +442,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                     return idevice_usbmuxd_unix_addr_new(pathPtr, &addr)
                 }
                 #else
-                debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) Unix socket not supported on this platform")
+                debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) Unix socket not supported on this platform")
                 #endif
             }
         }
@@ -454,12 +453,12 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
         if let err = err {
             let msg = self.getErrorMessage(from: err)
-            debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) addr creation failed: code=\(err.pointee.code), message=\(msg)")
+            debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) addr creation failed: code=\(err.pointee.code), message=\(msg)")
             defer { idevice_error_free(err) }
             throw IdeviceGatewayError(.connectionFailed, reason: "Failed to get usbmuxd addr: \(msg)")
         }
         guard let addr = addr else {
-            debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) usbmuxd addr is nil")
+            debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) usbmuxd addr is nil")
             throw IdeviceGatewayError(.connectionFailed, reason: "Usbmuxd addr was nil")
         }
         
@@ -470,7 +469,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         let connErr = idevice_usbmuxd_new_default_connection(0, &conn)
         if let connErr = connErr {
             let msg = self.getErrorMessage(from: connErr)
-            debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) new_default_connection failed: code=\(connErr.pointee.code), message=\(msg)")
+            debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) new_default_connection failed: code=\(connErr.pointee.code), message=\(msg)")
             defer { idevice_error_free(connErr) }
             idevice_usbmuxd_addr_free(addr)
             throw IdeviceGatewayError(.connectionFailed, reason: "Failed to connect to usbmuxd: \(msg)")
@@ -483,42 +482,54 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             let devErr = idevice_usbmuxd_get_devices(conn, &devices, &count)
             if let devErr = devErr {
                 let msg = self.getErrorMessage(from: devErr)
-                debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) get_devices failed: code=\(devErr.pointee.code), message=\(msg)")
+                debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) get_devices failed: code=\(devErr.pointee.code), message=\(msg)")
                 defer { idevice_error_free(devErr) }
                 idevice_usbmuxd_addr_free(addr)
                 throw IdeviceGatewayError(.connectionFailed, reason: "Failed to list usbmuxd devices: \(msg)")
             }
-            verboseLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) found \(count) devices")
+            verboseLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) found \(count) devices")
             if count > 0, let devicesPtr = devices, let firstDev = devicesPtr.pointee {
                 defer { idevice_usbmuxd_device_list_free(devices, count) }
                 let udidPtr = idevice_usbmuxd_device_get_udid(firstDev)
                 let deviceID = idevice_usbmuxd_device_get_device_id(firstDev)
-                verboseLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) creating provider for deviceID: \(deviceID)")
+                verboseLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) creating provider for deviceID: \(deviceID)")
                 provErr = usbmuxd_provider_new(addr, 0, udidPtr, deviceID, MinimuxerConstants.appName, &provider)
                 if let udidPtr = udidPtr {
                     idevice_string_free(udidPtr)
                 }
             } else {
-                verboseLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) no devices found on usbmuxd")
+                verboseLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) no devices found on usbmuxd")
                 idevice_usbmuxd_addr_free(addr)
                 throw IdeviceGatewayError(.connectionFailed, reason: "No devices found on usbmuxd")
             }
         } else {
-            debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) usbmuxd connection was nil")
+            debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) usbmuxd connection was nil")
             idevice_usbmuxd_addr_free(addr)
             throw IdeviceGatewayError(.connectionFailed, reason: "Usbmuxd connection was nil")
         }
         
         if let provErr = provErr {
             let msg = self.getErrorMessage(from: provErr)
-            debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) provider creation failed: code=\(provErr.pointee.code), message=\(msg)")
+            debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) provider creation failed: code=\(provErr.pointee.code), message=\(msg)")
             defer { idevice_error_free(provErr) }
             throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create usbmuxd provider: \(msg)")
         }
         guard let provider = provider else {
-            debugLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) provider is nil")
+            debugLog("[IdeviceGateway] makeUsbmuxdProvider(\(purpose)) provider is nil")
             throw IdeviceGatewayError(.connectionFailed, reason: "Usbmuxd provider was nil")
         }
+        return provider
+    }
+
+    private func performWithUsbmuxdService<T>(
+        connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
+        cleanup: @escaping (OpaquePointer?) -> Void,
+        serviceName: String,
+        action: (OpaquePointer) throws -> T
+    ) throws -> T {
+        verboseLog("[IdeviceGateway] performWithUsbmuxdService(\(serviceName)) started")
+
+        let provider = try makeUsbmuxdProvider(purpose: "performWithUsbmuxdService(\(serviceName))")
         var providerToFree: OpaquePointer? = provider
         defer {
             if let ptr = providerToFree {
@@ -631,6 +642,8 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] performWithEitherService(\(serviceName)) started, mode = .\(pairingFileType)")
         if pairingFileType == .rppairing {
             return try performWithService(connect: connectRP, cleanup: cleanup, serviceName: serviceName, action: action)
+        } else if usesDirectLockdownUsbmuxd {
+            return try performWithUsbmuxdService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
         } else {
             return try performWithTcpService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
         }
@@ -1443,43 +1456,45 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private func mountPersonalizedDdiIdevice(image: Data, trustcache: Data, manifest: Data) throws {
         verboseLog("[IdeviceGateway] mountPersonalizedDdiIdevice() starting traditional/TCP provider mounting")
 
-        guard let deviceEndpointIp = deviceEndpointIp else {
-            debugLog("[IdeviceGateway] mountPersonalizedDdiIdevice() failed because deviceEndpointIp is nil")
-            throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
-        }
-
-
-
-        guard let pairingFileData = self.pairingFileData else {
-            debugLog("[IdeviceGateway] error: pairingFileData is nil")
-            throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
-        }
-
-        var tempPairingFile: OpaquePointer? = nil
-        let parseErr = pairingFileData.withUnsafeBytes { buf in
-            return idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &tempPairingFile)
-        }
-        if let parseErr = parseErr {
-            let msg = self.getErrorMessage(from: parseErr)
-            debugLog("[IdeviceGateway] error: Failed to parse temporary pairing file: \(msg)")
-            defer { safeFreeError(parseErr) }
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
-        }
-        guard let tempPairingFile = tempPairingFile else {
-            throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
-        }
-
-        verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(MinimuxerConstants.lockdowndPort)...")
         var provider: OpaquePointer? = nil
-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
-            sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
-                return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
+        if usesDirectLockdownUsbmuxd {
+            provider = try makeUsbmuxdProvider(purpose: "mountPersonalizedDdiIdevice")
+        } else {
+            guard let deviceEndpointIp = deviceEndpointIp else {
+                debugLog("[IdeviceGateway] mountPersonalizedDdiIdevice() failed because deviceEndpointIp is nil")
+                throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
             }
-        }
-        if let provErr = provErr {
-            debugLog("[IdeviceGateway] error: Failed to create TCP provider")
-            defer { safeFreeError(provErr) }
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider")
+
+            guard let pairingFileData = self.pairingFileData else {
+                debugLog("[IdeviceGateway] error: pairingFileData is nil")
+                throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
+            }
+
+            var tempPairingFile: OpaquePointer? = nil
+            let parseErr = pairingFileData.withUnsafeBytes { buf in
+                return idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &tempPairingFile)
+            }
+            if let parseErr = parseErr {
+                let msg = self.getErrorMessage(from: parseErr)
+                debugLog("[IdeviceGateway] error: Failed to parse temporary pairing file: \(msg)")
+                defer { safeFreeError(parseErr) }
+                throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
+            }
+            guard let tempPairingFile = tempPairingFile else {
+                throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
+            }
+
+            verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(MinimuxerConstants.lockdowndPort)...")
+            let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
+                sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                    return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
+                }
+            }
+            if let provErr = provErr {
+                debugLog("[IdeviceGateway] error: Failed to create TCP provider")
+                defer { safeFreeError(provErr) }
+                throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider")
+            }
         }
         guard let provider = provider else {
             debugLog("[IdeviceGateway] error: TCP Provider was nil")

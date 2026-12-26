@@ -18,9 +18,11 @@ public var deviceProbeTimeoutCache: Int = AppConstants.Minimuxer.defaultTCPProbe
 public func syncMinimuxerBackendFromUserDefaults() {
     let raw = UserDefaults.standard.minimuxerGatewayBackend
     let preferredBackend = GatewayBackend(rawValue: raw) ?? .idevice
-    // Direct Lockdown relays libimobiledevice's usbmuxd-based classic lockdown
-    // path over the ldprobe transport, so it must use that backend.
-    selectedGatewayBackendCache = ConnectionConfig.shared.useDirectLockdown ? .libimobiledevice : preferredBackend
+    // Direct Lockdown routes the idevice gateway's classic lockdown services
+    // through the local usbmuxd relay. Keep the Rust idevice backend selected;
+    // the libimobiledevice backend shares symbol names with it and is not used
+    // for this path.
+    selectedGatewayBackendCache = ConnectionConfig.shared.useDirectLockdown ? .idevice : preferredBackend
 
     let overridePort = UserDefaults.standard.remotePairingPortOverride
     if overridePort > 0 && overridePort <= 65535 {

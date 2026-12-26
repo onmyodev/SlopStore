@@ -2,13 +2,13 @@
 //  DirectLockdownUsbmuxdProxy.swift
 //  SideStore
 //
-//  A small usbmuxd-compatible relay used by the libimobiledevice gateway in
-//  Direct Lockdown mode.
+//  A small usbmuxd-compatible relay used by the idevice gateway's
+//  usbmuxd provider in Direct Lockdown mode.
 //
-//  libimobiledevice normally discovers devices through a usbmuxd socket and
-//  opens services by sending usbmuxd `Connect` requests. We cannot change the
-//  library's TCP socket options from there, so this proxy speaks the usbmuxd
-//  protocol locally and bridges each `Connect` over DirectLockdownTransport.
+//  The idevice gateway normally reaches classic lockdownd through a TCP
+//  provider pointed at the VPN peer. Direct Lockdown instead swaps in the
+//  gateway's usbmuxd provider: this proxy speaks the usbmuxd protocol locally
+//  and bridges each `Connect` over DirectLockdownTransport.
 //
 //  Only the messages needed for a single local device are implemented:
 //  ListDevices, ReadPairRecord, ReadBUID, Listen and Connect.

@@ -3,8 +3,8 @@
 //  SideStore
 //
 //  Owns the Direct Lockdown transport lifecycle: selecting a classic lockdown
-//  pairing record, starting the local usbmuxd relay, and pointing
-//  libimobiledevice at it.
+//  pairing record, starting the local usbmuxd relay, and pointing the idevice
+//  gateway at it.
 //
 
 import Darwin
@@ -67,11 +67,12 @@ final class DirectLockdownManager: @unchecked Sendable {
         activate()
     }
 
-    /// Points libimobiledevice (via libusbmuxd) at the local relay.
+    /// Points the idevice gateway's usbmuxd provider at the local relay.
     func activate() {
         guard let port = proxy.port else { return }
         let address = "127.0.0.1:\(port)"
         setenv("USBMUXD_SOCKET_ADDRESS", address, 1)
+        setenv("SIDESTORE_DIRECT_LOCKDOWN", "1", 1)
         debugLog("[DirectLockdown] USBMUXD_SOCKET_ADDRESS set to \(address)")
     }
 
@@ -82,6 +83,7 @@ final class DirectLockdownManager: @unchecked Sendable {
         // Restore the address minimuxer's own usbmuxd proxy uses so the regular
         // connection modes keep working.
         setenv("USBMUXD_SOCKET_ADDRESS", MinimuxerCommon.MinimuxerConstants.usbmuxdSocket, 1)
+        unsetenv("SIDESTORE_DIRECT_LOCKDOWN")
         if wasRunning {
             debugLog("[DirectLockdown] restored USBMUXD_SOCKET_ADDRESS to \(MinimuxerCommon.MinimuxerConstants.usbmuxdSocket)")
         }
